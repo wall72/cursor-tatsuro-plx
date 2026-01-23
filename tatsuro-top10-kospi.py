@@ -6,6 +6,8 @@ import logging
 from datetime import datetime
 import os
 import time
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 def setup_logging():
@@ -36,110 +38,169 @@ def get_kospi200_stocks():
         logger.info("위키피디아에서 KOSPI200 종목 목록 수집 중...")
         
         url = "https://en.wikipedia.org/wiki/KOSPI_200"
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-        }
         
-        response = requests.get(url, headers=headers, timeout=10)
-        response.raise_for_status()
-        
-        soup = BeautifulSoup(response.text, 'html.parser')
-        
-        # pandas를 사용해서 테이블을 직접 읽기
-        import pandas as pd
-        
-        # 모든 테이블을 찾아서 pandas로 읽기 시도
-        tables = soup.find_all('table', {'class': 'wikitable'})
-        stocks = []
-        
-        for i, table in enumerate(tables):
-            try:
-                # 테이블을 DataFrame으로 변환
-                df = pd.read_html(str(table))[0]
-                logger.info(f"테이블 {i+1} 발견: {df.shape[0]}행, {df.shape[1]}열")
+        # pandas의 read_html을 URL에 직접 사용 (더 안정적)
+        try:
+            dfs = pd.read_html(url, attrs={'id': 'constituents'})
+            if dfs:
+                df = dfs[0]
+                logger.info(f"종목 테이블 발견: {df.shape[0]}행, {df.shape[1]}열")
                 logger.info(f"컬럼명: {list(df.columns)}")
+            else:
+                # id로 찾지 못하면 모든 테이블 시도
+                dfs = pd.read_html(url)
+                df = None
+                for table_df in dfs:
+                    # Company와 Symbol 컬럼이 있는 테이블 찾기
+                    if 'Company' in table_df.columns and 'Symbol' in table_df.columns:
+                        df = table_df
+                        logger.info(f"종목 테이블 발견: {df.shape[0]}행, {df.shape[1]}열")
+                        break
                 
-                # 각 행을 확인하여 종목 정보 추출
-                logger.info(f"테이블 {i+1}에서 종목 정보 추출 시작...")
-                valid_rows = 0
-                invalid_rows = 0
+                if df is None:
+                    logger.warning("종목 테이블을 찾을 수 없습니다. 첫 번째 테이블 사용")
+                    df = dfs[0] if dfs else None
+        except Exception as e:
+            logger.warning(f"pandas.read_html 실패: {e}, BeautifulSoup으로 재시도...")
+            # BeautifulSoup으로 대체
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+            }
+            response = requests.get(url, headers=headers, timeout=10)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.text, 'html.parser')
+            
+            # constituents 테이블 찾기
+            table = soup.find('table', {'id': 'constituents'})
+            if not table:
+                # 모든 wikitable 중에서 Company와 Symbol 컬럼이 있는 테이블 찾기
+                tables = soup.find_all('table', {'class': 'wikitable'})
+                for t in tables:
+                    headers_row = t.find('tr')
+                    if headers_row:
+                        headers_text = headers_row.get_text().lower()
+                        if 'company' in headers_text and 'symbol' in headers_text:
+                            table = t
+                            break
+            
+            if not table:
+                raise Exception("종목 테이블을 찾을 수 없습니다")
+            
+            # BeautifulSoup으로 직접 파싱
+            rows = table.find_all('tr')
+            if not rows:
+                raise Exception("테이블에 데이터가 없습니다")
+            
+            # 헤더 추출
+            header_row = rows[0]
+            headers = [th.get_text(strip=True) for th in header_row.find_all(['th', 'td'])]
+            
+            # 데이터 행 추출
+            data_rows = []
+            for row in rows[1:]:
+                cells = row.find_all(['td', 'th'])
+                if len(cells) >= 2:  # 최소 2개 컬럼 필요
+                    row_data = [cell.get_text(strip=True) for cell in cells]
+                    data_rows.append(row_data)
+            
+            # DataFrame 생성
+            if data_rows:
+                df = pd.DataFrame(data_rows, columns=headers[:len(data_rows[0])] if len(headers) >= len(data_rows[0]) else None)
+                if df.columns[0] != headers[0]:  # 컬럼명이 제대로 설정되지 않은 경우
+                    df.columns = headers[:len(df.columns)]
+            else:
+                raise Exception("테이블 데이터를 추출할 수 없습니다")
+        
+        if df is None:
+            raise Exception("데이터프레임을 생성할 수 없습니다")
+        
+        stocks = []
+        valid_rows = 0
+        invalid_rows = 0
+        
+        # 컬럼명 정규화
+        df.columns = [col.strip() for col in df.columns]
+        
+        # 가능한 컬럼명들
+        name_cols = ['Company', 'Name', '종목명', '회사명', 'Company Name']
+        code_cols = ['Symbol', 'Ticker', 'Code', '종목코드', '티커']
+        
+        # 실제 컬럼명 찾기
+        name_col = None
+        code_col = None
+        
+        for col in name_cols:
+            if col in df.columns:
+                name_col = col
+                break
+        
+        for col in code_cols:
+            if col in df.columns:
+                code_col = col
+                break
+        
+        # 컬럼을 찾지 못한 경우 첫 번째, 두 번째 컬럼 사용
+        if not name_col and len(df.columns) > 0:
+            name_col = df.columns[0]
+        if not code_col and len(df.columns) > 1:
+            code_col = df.columns[1]
+        
+        logger.info(f"사용 컬럼: 종목명='{name_col}', 종목코드='{code_col}'")
+        
+        # 각 행 처리
+        for idx, row in df.iterrows():
+            try:
+                # 종목명 추출
+                name = str(row[name_col]).strip() if name_col else None
+                code = str(row[code_col]).strip() if code_col else None
                 
-                for idx, row in df.iterrows():
-                    try:
-                        # 다양한 컬럼명 패턴 시도
-                        name = None
+                # 종목명에서 링크 텍스트 추출 (BeautifulSoup 링크 제거)
+                if name and '<' in name:
+                    # HTML 태그가 포함된 경우 BeautifulSoup으로 파싱
+                    name_soup = BeautifulSoup(name, 'html.parser')
+                    name = name_soup.get_text().strip()
+                
+                # 종목명 정리 (특수문자 제거, 공백 정리)
+                if name and name != 'nan':
+                    name = re.sub(r'[^\w\s]', '', name).strip()
+                    name = re.sub(r'\s+', ' ', name)
+                
+                # 종목코드 정리 (앞자리 0 채우기)
+                if code:
+                    # 숫자만 추출
+                    code_digits = re.sub(r'\D', '', code)
+                    if code_digits.isdigit():
+                        code = code_digits.zfill(6)
+                    else:
                         code = None
-                        
-                        # 가능한 컬럼명들
-                        name_cols = ['Company', 'Name', '종목명', '회사명', 'Company Name']
-                        code_cols = ['Ticker', 'Code', '종목코드', 'Symbol', '티커']
-                        
-                        # 종목명 찾기
-                        for col in name_cols:
-                            if col in df.columns:
-                                name = str(row[col]).strip()
-                                break
-                        
-                        # 종목코드 찾기
-                        for col in code_cols:
-                            if col in df.columns:
-                                code = str(row[col]).strip()
-                                break
-                        
-                        # 종목명이 없으면 첫 번째 컬럼 사용
-                        if not name and len(df.columns) > 0:
-                            name = str(row.iloc[0]).strip()
-                        
-                        # 종목코드가 없으면 두 번째 컬럼 사용
-                        if not code and len(df.columns) > 1:
-                            code = str(row.iloc[1]).strip()
-                        
-                        # 종목명 정리 (특수문자 제거, 공백 정리)
-                        if name and name != 'nan':
-                            # 특수문자 제거 및 공백 정리
-                            import re
-                            name = re.sub(r'[^\w\s]', '', name).strip()
-                            name = re.sub(r'\s+', ' ', name)  # 여러 공백을 하나로
-                        
-                        # 종목코드 정리 (앞자리 0 채우기)
-                        if code and code.isdigit():
-                            # 숫자만 있는 경우 6자리로 맞추기
-                            code = code.zfill(6)
-                        
-                        # 디버깅: 각 행의 데이터 확인
-                        if idx < 10:  # 처음 10개 행만 상세 로그
-                            logger.info(f"  행 {idx}: name='{name}', code='{code}'")
-                        
-                        # 코드가 6자리 숫자이고 종목명이 유효한지 확인
-                        if code and code.isdigit() and len(code) == 6 and name and name != 'nan' and len(name) > 0:
-                            stocks.append({
-                                'name': name,
-                                'code': code,
-                                'ticker': f"{code}.KS"  # 한국 주식은 .KS 접미사
-                            })
-                            logger.info(f"  수집: {name} ({code})")
-                            valid_rows += 1
-                        else:
-                            invalid_rows += 1
-                            if idx < 10:  # 처음 10개만 상세 로그
-                                logger.info(f"  제외: name='{name}', code='{code}' (조건 불만족)")
-                            
-                    except Exception as e:
-                        logger.error(f"행 {idx} 처리 오류: {e}")
-                        invalid_rows += 1
-                        continue
                 
-                logger.info(f"테이블 {i+1} 결과: 유효한 종목 {valid_rows}개, 제외된 행 {invalid_rows}개")
+                # 유효성 검사
+                if code and len(code) == 6 and name and name != 'nan' and len(name) > 0:
+                    # 중복 제거
+                    if not any(s['code'] == code for s in stocks):
+                        stocks.append({
+                            'name': name,
+                            'code': code,
+                            'ticker': f"{code}.KS"
+                        })
+                        valid_rows += 1
+                        if valid_rows <= 10:  # 처음 10개만 로그
+                            logger.info(f"  수집: {name} ({code})")
+                else:
+                    invalid_rows += 1
+                    if invalid_rows <= 5:  # 처음 5개만 로그
+                        logger.debug(f"  제외: name='{name}', code='{code}'")
                         
             except Exception as e:
-                logger.error(f"테이블 {i+1} 처리 오류: {e}")
+                logger.debug(f"행 {idx} 처리 오류: {e}")
+                invalid_rows += 1
                 continue
         
-        logger.info(f"총 {len(stocks)}개 KOSPI200 종목 수집 완료")
+        logger.info(f"총 {len(stocks)}개 KOSPI200 종목 수집 완료 (유효: {valid_rows}, 제외: {invalid_rows})")
         return stocks
         
     except Exception as e:
-        logger.error(f"KOSPI200 종목 수집 실패: {e}")
+        logger.error(f"KOSPI200 종목 수집 실패: {e}", exc_info=True)
         return []
 
 
@@ -151,36 +212,51 @@ def get_stock_data(ticker, name):
         stock = yf.Ticker(ticker)
         info = stock.info
         
+        # info가 비어있거나 None인 경우 처리
+        if not info or len(info) == 0:
+            logger.debug(f"{name}: 정보가 없습니다")
+            return None
+        
         # 필요한 데이터 추출
-        market_cap = info.get('marketCap', 0)
+        market_cap = info.get('marketCap', 0) or 0
+        
+        # 시가총액이 0이면 스킵
+        if market_cap == 0:
+            logger.debug(f"{name}: 시가총액 정보가 없습니다")
+            return None
         
         # PER 데이터 - 여러 필드 시도
-        per = info.get('trailingPE', None)
-        if per is None:
-            per = info.get('forwardPE', None)
-        if per is None:
-            per = info.get('priceEarnings', None)
+        per = info.get('trailingPE') or info.get('forwardPE') or info.get('priceEarnings')
         
         # PBR 데이터 - 여러 필드 시도
-        pbr = info.get('priceToBook', None)
-        if pbr is None:
-            pbr = info.get('priceBook', None)
-        if pbr is None:
-            pbr = info.get('bookValue', None)
+        pbr = info.get('priceToBook') or info.get('priceBook') or info.get('pbRatio')
         
-        # 배당수익률 (야후 파이낸스 한국 주식 데이터가 100배 높게 나오므로 조정)
-        dividend_yield = info.get('dividendYield', 0) if info.get('dividendYield') else 0
+        # PBR이 없으면 시가총액과 장부가치로 계산 시도
+        if pbr is None:
+            book_value = info.get('bookValue')
+            current_price = info.get('currentPrice') or info.get('regularMarketPrice')
+            if book_value and current_price and book_value > 0:
+                pbr = current_price / book_value
+        
+        # 배당수익률 (야후 파이낸스는 소수점 형태로 제공, 예: 0.03 = 3%)
+        dividend_yield = info.get('dividendYield', 0) or 0
+        # 소수점을 퍼센트로 변환 (0.03 -> 3.0)
+        # 한국 주식의 경우 이미 퍼센트 단위일 수 있으므로 확인
+        if dividend_yield:
+            # 1보다 작으면 소수점 형태 (0.03 = 3%)
+            if dividend_yield < 1:
+                dividend_yield = dividend_yield * 100
+            # 비정상적으로 높은 값(100% 이상)은 제외
+            if dividend_yield > 100:
+                dividend_yield = 0
         
         # 시가총액을 억원 단위로 변환
-        market_cap_billion = market_cap / 100000000 if market_cap > 0 else 0
+        market_cap_billion = market_cap / 100000000
         
-        # PER, PBR이 없으면 기본값 설정 (실제 투자에서는 다른 데이터 소스 필요)
-        if per is None:
-            per = 15.0  # 기본 PER 값
-        if pbr is None:
-            pbr = 1.5   # 기본 PBR 값
+        # PER, PBR이 없으면 None으로 유지 (나중에 필터링)
+        # 기본값을 설정하지 않고, 데이터가 완전한 종목만 사용
         
-        logger.info(f"  {name}: 시총 {market_cap_billion:.0f}억, PER {per}, PBR {pbr}, 배당 {dividend_yield:.1f}%")
+        logger.debug(f"  {name}: 시총 {market_cap_billion:.0f}억, PER {per}, PBR {pbr}, 배당 {dividend_yield:.1f}%")
         
         return {
             'name': name,
@@ -192,24 +268,30 @@ def get_stock_data(ticker, name):
         }
         
     except Exception as e:
-        logger.error(f"{name} 데이터 수집 실패: {e}")
+        logger.debug(f"{name} 데이터 수집 실패: {e}")
         return None
 
 
 def calculate_score(row):
-    """Tatsuro 방식 점수 계산"""
-    score_val = 0
+    """Tatsuro 방식 점수 계산
     
-    # PER 역수 (낮을수록 좋음)
-    if row['per'] and row['per'] > 0:
-        score_val += 1 / row['per']
+    점수 = (1/PER) + (1/PBR) + 배당수익률
+    - PER, PBR이 낮을수록 좋음 (역수 사용)
+    - 배당수익률이 높을수록 좋음
+    """
+    score_val = 0.0
     
-    # PBR 역수 (낮을수록 좋음)
-    if row['pbr'] and row['pbr'] > 0:
-        score_val += 1 / row['pbr']
+    # PER 역수 (낮을수록 좋음, 0보다 큰 값만 사용)
+    if pd.notna(row['per']) and row['per'] > 0:
+        score_val += 1.0 / row['per']
     
-    # 배당수익률 (높을수록 좋음)
-    score_val += row['dividend_yield']
+    # PBR 역수 (낮을수록 좋음, 0보다 큰 값만 사용)
+    if pd.notna(row['pbr']) and row['pbr'] > 0:
+        score_val += 1.0 / row['pbr']
+    
+    # 배당수익률 (높을수록 좋음, 퍼센트 단위)
+    if pd.notna(row['dividend_yield']) and row['dividend_yield'] >= 0:
+        score_val += row['dividend_yield']  # 퍼센트 단위 그대로 사용
     
     return score_val
 
@@ -221,18 +303,28 @@ def analyze_stocks(stocks_data):
     # DataFrame 생성
     df = pd.DataFrame(stocks_data)
     
-    # 데이터가 완전한 종목만 필터링 (PER, PBR, 배당수익률이 모두 있는 종목)
+    # 데이터 통계 출력
+    logger.info(f"총 {len(df)}개 종목 데이터 수집됨")
+    logger.info(f"  - PER 데이터 있는 종목: {df['per'].notna().sum()}개")
+    logger.info(f"  - PBR 데이터 있는 종목: {df['pbr'].notna().sum()}개")
+    logger.info(f"  - 배당수익률 데이터 있는 종목: {df['dividend_yield'].notna().sum()}개")
+    logger.info(f"  - PER과 PBR 모두 있는 종목: {((df['per'].notna()) & (df['pbr'].notna())).sum()}개")
+    
+    # 데이터 필터링: PER이 있고 양수인 종목 (PBR은 선택사항)
+    # 배당수익률은 선택사항으로 처리 (없으면 0으로 간주)
     complete_data_df = df[
         (df['per'].notna()) & 
-        (df['pbr'].notna()) & 
-        (df['dividend_yield'].notna()) &
-        (df['per'] > 0) & 
-        (df['pbr'] > 0) &
-        (df['dividend_yield'] >= 0)
+        (df['per'] > 0)
     ].copy()
+    
+    # PBR이 없는 경우 None으로 유지 (점수 계산 시 제외)
+    # 배당수익률이 없는 경우 0으로 설정
+    complete_data_df['dividend_yield'] = complete_data_df['dividend_yield'].fillna(0)
+    complete_data_df['dividend_yield'] = complete_data_df['dividend_yield'].clip(lower=0)
     
     excluded_count = len(df) - len(complete_data_df)
     logger.info(f"데이터가 완전하지 않은 종목 {excluded_count}개 제외됨")
+    logger.info(f"분석 대상 종목: {len(complete_data_df)}개")
     
     if len(complete_data_df) == 0:
         logger.warning("데이터가 완전한 종목이 없습니다.")
@@ -246,23 +338,29 @@ def analyze_stocks(stocks_data):
     logger.info(f"1조~2조 사이 종목 수: {len(complete_data_df[(complete_data_df['market_cap'] >= 100000) & (complete_data_df['market_cap'] <= 200000)])}개")
     
     # 시가총액 기준을 현실적으로 조정 (KOSPI200은 대형주 중심)
-    # 옵션 1: 10만억 이하 (중소형주 포함)
-    # 옵션 2: 5만억 이하 (소형주 중심)  
-    # 옵션 3: 평균 이하 (154,796억 이하)
-    # 옵션 4: 1조~2조 사이 (대형주 중에서도 적당한 규모)
-    # 옵션 5: 5000억~1조 사이 (중소형주~대형주)
-    
-    # 현재는 5000억~1조 사이로 설정 (5000억 이상 1조 이하)
-    market_cap_min = 50000   # 5000억원
+    # Tatsuro 방식: 적당한 규모의 가치주 선호
+    # 현재는 5천억~1조 사이로 설정 (중소형~대형주)
+    market_cap_min = 50000   # 5천억원
     market_cap_max = 100000  # 1조원
+    
     filtered_df = complete_data_df[
         (complete_data_df['market_cap'] >= market_cap_min) & 
         (complete_data_df['market_cap'] <= market_cap_max)
     ]
     
     if len(filtered_df) == 0:
-        logger.warning(f"시가총액 5천억~1조 사이 종목이 없습니다.")
-        return pd.DataFrame(), excluded_count
+        logger.warning(f"시가총액 {market_cap_min//10000}천억~{market_cap_max//10000}조 사이 종목이 없습니다.")
+        # 필터를 완화하여 재시도
+        logger.info("필터를 완화하여 재시도...")
+        market_cap_min = 30000  # 3천억원
+        market_cap_max = 150000  # 1.5조원
+        filtered_df = complete_data_df[
+            (complete_data_df['market_cap'] >= market_cap_min) & 
+            (complete_data_df['market_cap'] <= market_cap_max)
+        ]
+        if len(filtered_df) == 0:
+            logger.warning("완화된 필터로도 종목을 찾을 수 없습니다.")
+            return pd.DataFrame(), excluded_count
     
     # 점수 계산
     filtered_df['score'] = filtered_df.apply(calculate_score, axis=1)
@@ -312,19 +410,43 @@ def main():
         logger.error("종목 목록을 가져올 수 없습니다.")
         return
     
-    # 2. 각 종목의 데이터 수집
-    logger.info("yfinance에서 종목 데이터 수집 중...")
+    # 2. 각 종목의 데이터 수집 (멀티스레딩으로 성능 개선)
+    logger.info(f"yfinance에서 {len(stocks)}개 종목 데이터 수집 중...")
     stocks_data = []
     
-    for i, stock in enumerate(stocks):  # 전체 200개 종목 처리
-        logger.info(f"데이터 수집 중: {stock['name']} ({i+1}/{len(stocks)})")
+    def fetch_stock_data(stock):
+        """종목 데이터를 가져오는 헬퍼 함수"""
+        try:
+            data = get_stock_data(stock['ticker'], stock['name'])
+            return data
+        except Exception as e:
+            logger.debug(f"{stock['name']} 데이터 수집 실패: {e}")
+            return None
+    
+    # ThreadPoolExecutor를 사용하여 병렬 처리 (최대 5개 동시 요청)
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        # 모든 작업 제출
+        future_to_stock = {
+            executor.submit(fetch_stock_data, stock): stock 
+            for stock in stocks
+        }
         
-        data = get_stock_data(stock['ticker'], stock['name'])
-        if data:
-            stocks_data.append(data)
-        
-        # API 요청 간격 조절 (너무 빠르면 차단될 수 있음)
-        time.sleep(0.1)
+        # 완료된 작업 처리
+        completed = 0
+        for future in as_completed(future_to_stock):
+            completed += 1
+            stock = future_to_stock[future]
+            try:
+                data = future.result()
+                if data:
+                    stocks_data.append(data)
+                if completed % 10 == 0 or completed == len(stocks):
+                    logger.info(f"진행 상황: {completed}/{len(stocks)} 완료 (수집 성공: {len(stocks_data)}개)")
+            except Exception as e:
+                logger.debug(f"{stock['name']} 처리 중 오류: {e}")
+            
+            # API 요청 간격 조절 (너무 빠르면 차단될 수 있음)
+            time.sleep(0.05)
     
     if not stocks_data:
         logger.error("종목 데이터를 가져올 수 없습니다.")
